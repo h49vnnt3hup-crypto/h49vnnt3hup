@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>航行警告 分析マップ</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+<style>
+body, html { margin: 0; height: 100%; font-family: sans-serif; }
+#controls { padding: 10px; background: #f4f4f4; }
+textarea { width: 100%; height: 90px; }
+button { margin: 4px 4px 4px 0; }
+.item { background: white; padding: 6px; margin-bottom: 6px; border-radius: 4px; font-size: 13px; }
+#map { height: calc(100% - 360px); }
+</style>
+</head>
+<body>
+
+<div id="controls">
+  <b>航行警告文（原文）</b>
+  <textarea id="warningText"></textarea><br>
+  <button onclick="addWarning()">追加</button>
+  <button onclick="exportGeoJSON()">選択してGeoJSON出力</button>
+
+  <div style="margin-top:8px;">
+    <button onclick="toggleList()" id="listToggle">▶ 警告リスト（0件）</button>
+  </div>
+
+  <div id="warningList" style="display:none;"></div>
+</div>
+
+<div id="map"></div>
+
+<script>
+/* ===== Map ===== */
+const map = L.map('map').setView([18, 109], 6);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  attribution: '© OpenStreetMap contributors'
+}).addTo(map);
+
+/* ===== Utils ===== */
+function dmsToDecimal(d, m) {
+  return parseFloat(d) + parseFloat(m) / 60;
+}
+
+function extractCoordinates(text) {
+  const regex = /(\d+)-(\d+\.?\d*)N\s*(\d+)-(\d+\.?\d*)E/g;
+  const coords = [];
+  let match;
+  while ((match = regex.exec(text)) !== null) {
+    coords.push([
+      dmsToDecimal(match[1], match[2]),
+      dmsToDecimal(match[3], match[4])
+    ]);
+  }
+  return coords;
+}
+
+function extractPeriod(text) {
+  const r = /(\d{4})年(\d{1,2})月(\d{1,2})日.*?(\d{4})年(\d{1,2})月(\d{1,2})日/;
+  const m = text.match(r);
+  if (!m) return null;
+  return {
+    start: `${m[1]}-${m[2].padStart(2,"0")}-${m[3].padStart(2,"0")}`,
+    end: `${m[4]}-${m[5].padStart(2,"0")}-${m[6].padStart(2,"0")}`
+  };
+}
+
+// 簡易面積（分析用）
+function polygonArea(coords) {
+  let area = 0;
+  for (let i = 0; i < coords.length; i++) {
+    const [lat1, lon1] = coords[i];
+    const [lat2, lon2] = coords[(i + 1) % coords.length];
+    area += lon1 * lat2 - lon2 * lat1;
+  }
+  return Math.abs(area / 2) * 12365;
+}
+
+/* ===== Data ===== */
+let warnings = JSON.parse(localStorage.getItem("warnings") || "[]");
+const layers = {};
+
+/* ===== List Toggle ===== */
+let listVisible = false;
+function toggleList() {
+  listVisible = !listVisible;
+  document.getElementById("warningList").style.display = listVisible ? "block" : "none";
+  updateListButton();
+}
+function updateListButton() {
+  const btn = document.getElementById("listToggle");
+  btn.textContent = (listVisible ? "▼" : "▶") + ` 警告リスト（${warnings.length}件）`;
+}
+
+/* ===== Core ===== */
+function save() {
+  localStorage.setItem("warnings", JSON.stringify(warnings));
+}
+
+function renderList() {
+  const list = document.getElementById("warningList");
+  list.innerHTML = "";
+  warnings.forEach((w, i) => {
+    const div = document.createElement("div");
+    div.className = "item";
+    div.innerHTML = `
+      <input type="checkbox" id="chk${i}" ${w.selected?"checked":""} onchange="toggleSelect(${i})">
+      <b>${w.id}</b><br>
+      期間：${w.period?.start || "?"} ～ ${w.period?.end || "?"}<br>
+      座標数：${w.coords.length}<br>
+      面積：約${w.area.toFixed(2)} km²<br>
+      <button onclick="toggle(${i})">👁</button>
+      <button onclick="zoomTo(${i})">📍</button>
+      <button onclick="removeWarning(${i})">🗑</button>
+    `;
+    list.appendChild(div);
+  });
+  updateListButton();
+}
+
+/* ===== チェックで選択 & マップ色分け ===== */
+function toggleSelect(i) {
+  const w = warnings[i];
+  w.selected = !w.selected;
+  const layer = layers[w.id];
+  if (layer) {
+    if (w.selected) layer.setStyle({ color: "red", fillOpacity: 0.35 });
+    else layer.setStyle({ color: "#ff9999", fillOpacity: 0.2 });
+  }
+  save();
+}
+
+/* ===== 警告追加 ===== */
+function addWarning() {
+  const text = document.getElementById("warningText").value;
+  const coords = extractCoordinates(text);
+  if (coords.length < 3) { alert("座標が不足しています"); return; }
+
+  const id = `WN-${Date.now()}`;
+  const period = extractPeriod(text);
+  const area = polygonArea(coords);
+
+  const layer = L.polygon(coords, { color: "red", fillOpacity: 0.35 }).addTo(map);
+  layer.bindPopup(`<pre>${text}</pre>`);
+  layers[id] = layer;
+
+  warnings.push({ id, rawText: text, coords, period, area, visible: true, selected: true });
+
+  save();
+  renderList();
+  map.fitBounds(layer.getBounds());
+  document.getElementById("warningText").value = "";
+}
+
+/* ===== マップ操作 ===== */
+function toggle(i) {
+  const w = warnings[i];
+  const layer = layers[w.id];
+  if (!layer) return;
+  if (w.visible) map.removeLayer(layer);
+  else layer.addTo(map);
+  w.visible = !w.visible;
+  save();
+}
+
+function zoomTo(i) {
+  const layer = layers[warnings[i].id];
+  if (layer) map.fitBounds(layer.getBounds());
+}
+
+function removeWarning(i) {
+  const w = warnings[i];
+  const layer = layers[w.id];
+  if (layer) map.removeLayer(layer);
+  delete layers[w.id];
+  warnings.splice(i, 1);
+  save();
+  renderList();
+}
+
+/* ===== GeoJSON出力（選択分のみ） ===== */
+function exportGeoJSON() {
+  const selectedWarnings = warnings.filter(w => w.selected);
+  if (selectedWarnings.length === 0) { alert("エクスポートする警告をチェックしてください"); return; }
+
+  const geo = {
+    type: "FeatureCollection",
+    features: selectedWarnings.map(w => ({
+      type: "Feature",
+      properties: { id: w.id, start: w.period?.start, end: w.period?.end, area_km2: w.area },
+      geometry: { type: "Polygon", coordinates: [[ ...w.coords.map(c => [c[1], c[0]]), [w.coords[0][1], w.coords[0][0]] ]] }
+    }))
+  };
+
+  const blob = new Blob([JSON.stringify(geo, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "warnings.geojson";
+  a.click();
+}
+
+/* ===== Restore from LocalStorage ===== */
+warnings.forEach(w => {
+  const layer = L.polygon(w.coords, { 
+    color: w.selected ? "red" : "#ff9999",
+    fillOpacity: w.selected ? 0.35 : 0.2
+  }).addTo(map);
+  layer.bindPopup(`<pre>${w.rawText}</pre>`);
+  layers[w.id] = layer;
+  if (!w.visible) map.removeLayer(layer);
+});
+
+renderList();
+</script>
+
+</body>
+</html>
